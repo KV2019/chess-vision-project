@@ -135,9 +135,11 @@ class ChessVisionGame:
         """Process a camera frame based on current state."""
         display = frame.copy()
         
-        # Try to detect board
+        # Try to detect board (priority: manual > saved > auto-detect)
         if self.manual_corners is not None:
             corners = self.manual_corners
+        elif self.board_detector.get_saved_corners() is not None:
+            corners = self.board_detector.get_saved_corners()
         else:
             corners = self.board_detector.find_board_corners(frame)
         
@@ -180,8 +182,9 @@ class ChessVisionGame:
                     self.state = GameState.WAITING_ENGINE
                     self._get_engine_move()
             
-            # Visualize detection
-            viz = self.piece_detector.visualize_detection(board_image, self.white_on_bottom)
+            # Visualize game state (based on chess library, not visual detection)
+            viz = self.piece_detector.visualize_game_state(
+                board_image, self.move_detector.chess_board, self.white_on_bottom)
             cv2.imshow("Board", viz)
             self._draw_status(display, "Your turn - make a move", (0, 255, 0))
             
@@ -200,13 +203,11 @@ class ChessVisionGame:
         move = self.engine.get_best_move(board)
         
         if move is not None:
-            # Announce the move
-            self.speech.speak_move(move, board)
-            
-            # Apply to internal board
+            # Apply to internal board FIRST (before speech which may block)
             self.move_detector.apply_opponent_move(move)
             
             print(f"Engine plays: {move.uci()}")
+            print(f">>> Make this move on the board <<<")
             print(f"Position: {self.move_detector.get_board_fen()}")
             
             # Check for game over
@@ -214,6 +215,10 @@ class ChessVisionGame:
                 self._handle_game_over()
             else:
                 self.state = GameState.WAITING_PLAYER
+            
+            # Announce the move LAST (speech may block briefly)
+            print(f"[DEBUG] Announcing move: {move.uci()}")
+            self.speech.speak_move(move, board)
         else:
             print("Engine failed to find a move")
             self.state = GameState.WAITING_PLAYER
@@ -317,6 +322,8 @@ class ChessVisionGame:
         
         if self.manual_corners is not None:
             corners = self.manual_corners
+        elif self.board_detector.get_saved_corners() is not None:
+            corners = self.board_detector.get_saved_corners()
         else:
             corners = self.board_detector.find_board_corners(frame)
         
@@ -328,7 +335,12 @@ class ChessVisionGame:
         warped = self.board_detector.extract_board(frame, corners)
         
         if warped is not None:
+            # Auto-detect board orientation based on piece brightness
+            self.white_on_bottom = self._detect_board_orientation(warped)
+            print(f"Auto-detected orientation: {'White' if self.white_on_bottom else 'Black'} on bottom")
+            
             self.piece_detector.calibrate_from_starting_position(warped, self.white_on_bottom)
+            self.move_detector.set_orientation(self.white_on_bottom)
             self.move_detector.update_baseline(warped)
             
             self.state = GameState.WAITING_PLAYER
@@ -344,6 +356,49 @@ class ChessVisionGame:
                 self.state = GameState.WAITING_ENGINE
                 self._get_engine_move()
     
+    def _detect_board_orientation(self, board_image: np.ndarray) -> bool:
+        """
+        Auto-detect board orientation by checking which side has lighter pieces.
+        
+        Args:
+            board_image: Warped board image in starting position
+            
+        Returns:
+            True if white pieces are on bottom (rows 6-7), False otherwise
+        """
+        from src.utils import split_board_into_squares
+        
+        squares = split_board_into_squares(board_image)
+        
+        # Calculate average brightness of pieces on top rows (0-1) vs bottom rows (6-7)
+        top_brightness: list[float] = []
+        bottom_brightness: list[float] = []
+        
+        for row in [0, 1]:
+            for col in range(8):
+                square = squares[row][col]
+                gray = cv2.cvtColor(square, cv2.COLOR_BGR2GRAY)
+                # Get center region to avoid square edges
+                h, w = gray.shape
+                center = gray[h//4:3*h//4, w//4:3*w//4]
+                top_brightness.append(float(np.mean(center)))
+        
+        for row in [6, 7]:
+            for col in range(8):
+                square = squares[row][col]
+                gray = cv2.cvtColor(square, cv2.COLOR_BGR2GRAY)
+                h, w = gray.shape
+                center = gray[h//4:3*h//4, w//4:3*w//4]
+                bottom_brightness.append(float(np.mean(center)))
+        
+        avg_top = float(np.mean(top_brightness))
+        avg_bottom = float(np.mean(bottom_brightness))
+        
+        print(f"[DEBUG] Top rows brightness: {avg_top:.1f}, Bottom rows brightness: {avg_bottom:.1f}")
+        
+        # White pieces are brighter, so if bottom is brighter, white is on bottom
+        return avg_bottom > avg_top
+    
     def _manual_select(self, frame: np.ndarray) -> None:
         """Manually select board corners."""
         selector = ManualBoardSelector()
@@ -351,6 +406,8 @@ class ChessVisionGame:
         
         if self.manual_corners is not None:
             print("Manual corners set")
+            # Save corners for next time
+            self.board_detector.save_corners(self.manual_corners)
     
     def _reset_game(self) -> None:
         """Reset the game."""

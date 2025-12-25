@@ -30,10 +30,15 @@ class MoveDetector:
         self.piece_detector = piece_detector
         self.previous_occupancy: Optional[np.ndarray] = None
         self.previous_board_image: Optional[np.ndarray] = None
+        self.baseline_board_image: Optional[np.ndarray] = None  # Smoothed baseline
         self.chess_board = chess.Board()  # Tracks game state for validation
         self.white_on_bottom = True
         self.stability_counter = 0
         self.last_detected_change: Optional[Set[str]] = None
+        self.frames_since_move = 0  # Count frames since last move
+        self.baseline_alpha = 0.05  # How fast to update baseline (lower = more stable)
+        self.motion_cooldown = 0  # Frames to wait after motion stops
+        self.last_frame: Optional[np.ndarray] = None  # For motion detection
         
     def set_orientation(self, white_on_bottom: bool) -> None:
         """Set board orientation."""
@@ -43,9 +48,13 @@ class MoveDetector:
         """Reset the move detector for a new game."""
         self.previous_occupancy = None
         self.previous_board_image = None
+        self.baseline_board_image = None
         self.chess_board = chess.Board()
         self.stability_counter = 0
         self.last_detected_change = None
+        self.frames_since_move = 0
+        self.motion_cooldown = 0
+        self.last_frame = None
     
     def set_position(self, fen: str) -> None:
         """
@@ -56,19 +65,26 @@ class MoveDetector:
         """
         self.chess_board = chess.Board(fen)
     
-    def update_baseline(self, board_image: np.ndarray) -> None:
+    def update_baseline(self, board_image: np.ndarray, force: bool = False) -> None:
         """
-        Update the baseline board state.
+        Update the baseline board state using exponential moving average.
         
         Args:
             board_image: Current warped board image
+            force: If True, reset baseline completely instead of blending
         """
-        self.previous_occupancy = self.piece_detector.get_occupancy_grid(board_image)
+        if self.baseline_board_image is None or force:
+            self.baseline_board_image = board_image.astype(np.float32)
+        else:
+            # Exponential moving average to smooth out camera noise
+            cv2.accumulateWeighted(board_image, self.baseline_board_image, self.baseline_alpha)
+        
         self.previous_board_image = board_image.copy()
+        self.frames_since_move = 0
     
     def detect_changed_squares(self, board_image: np.ndarray) -> Set[str]:
         """
-        Detect which squares have changed from the previous state.
+        Detect which squares have changed using frame differencing.
         
         Args:
             board_image: Current warped board image
@@ -76,18 +92,63 @@ class MoveDetector:
         Returns:
             Set of square names that changed (e.g., {'e2', 'e4'})
         """
-        if self.previous_occupancy is None:
-            self.update_baseline(board_image)
+        # First check for motion (hand over board)
+        if self.last_frame is not None:
+            motion = cv2.absdiff(board_image, self.last_frame)
+            motion_gray = cv2.cvtColor(motion, cv2.COLOR_BGR2GRAY)
+            motion_amount = float(np.mean(motion_gray))
+            
+            if motion_amount > 8:  # Significant motion detected (hand moving)
+                self.motion_cooldown = 5  # Wait 5 frames after motion stops (faster)
+                self.last_frame = board_image.copy()
+                return set()  # Don't process while hand is moving
+        
+        self.last_frame = board_image.copy()
+        
+        if self.motion_cooldown > 0:
+            self.motion_cooldown -= 1
+            return set()  # Still cooling down after motion
+        
+        if self.baseline_board_image is None:
+            self.update_baseline(board_image, force=True)
             return set()
         
-        current_occupancy = self.piece_detector.get_occupancy_grid(board_image)
+        # Convert baseline to uint8 for comparison
+        baseline_uint8 = self.baseline_board_image.astype(np.uint8)
+        
+        # Calculate pixel-wise difference between current and smoothed baseline
+        diff = cv2.absdiff(board_image, baseline_uint8)
+        gray_diff = cv2.cvtColor(diff, cv2.COLOR_BGR2GRAY)
+        
+        # Threshold the difference
+        _, thresh_diff = cv2.threshold(gray_diff, config.FRAME_DIFF_THRESHOLD, 255, cv2.THRESH_BINARY)
+        
+        # Split into squares and check each one
+        squares = split_board_into_squares(thresh_diff)
         
         changed: Set[str] = set()
+        max_change_ratio = 0.0
         for row in range(8):
             for col in range(8):
-                if current_occupancy[row, col] != self.previous_occupancy[row, col]:
+                square_diff = squares[row][col]
+                # Calculate what percentage of pixels changed
+                change_ratio = np.sum(square_diff > 0) / square_diff.size
+                max_change_ratio = max(max_change_ratio, change_ratio)
+                
+                if change_ratio > config.SQUARE_CHANGE_PERCENT:
                     square_name = square_to_algebraic(row, col, self.white_on_bottom)
                     changed.add(square_name)
+        
+        # If no significant change, continuously update baseline to adapt to lighting/camera noise
+        if len(changed) <= 1:  # Allow for 1 random noisy square
+            self.frames_since_move += 1
+            # Update baseline slowly when stable
+            if self.frames_since_move > 10:  # Wait a few frames after potential activity
+                cv2.accumulateWeighted(board_image, self.baseline_board_image, self.baseline_alpha)
+        
+        # Only report meaningful changes (at least 2 squares for a move)
+        if len(changed) >= 2:
+            print(f"[DEBUG] Changed squares detected: {changed}")
         
         return changed
     
@@ -126,13 +187,53 @@ class MoveDetector:
             if move in self.chess_board.legal_moves:
                 # Apply move to internal board
                 self.chess_board.push(move)
-                # Update baseline
-                self.update_baseline(board_image)
+                # Update baseline (force reset after move)
+                self.update_baseline(board_image, force=True)
                 self.stability_counter = 0
                 self.last_detected_change = None
                 return move
             else:
+                # Move detected but not legal for current player
+                # Check if this is opponent's piece being moved physically
+                piece = self.chess_board.piece_at(move.from_square)
+                if piece is not None:
+                    piece_is_white = piece.color == chess.WHITE
+                    its_white_turn = self.chess_board.turn == chess.WHITE
+                    
+                    # If it's White's turn but a Black piece moved (or vice versa),
+                    # this is you physically making the opponent's move
+                    if piece_is_white != its_white_turn:
+                        print(f"[DEBUG] Opponent piece physically moved ({move.uci()}), updating baseline")
+                        self.update_baseline(board_image, force=True)
+                        self.stability_counter = 0
+                        self.last_detected_change = None
+                        return None  # Not your move, just baseline update
+                
                 print(f"Detected move {move} is not legal")
+        
+        # If no valid move found, check if there's a mix of opponent pieces and player moves
+        # Filter out opponent piece squares and try to find player's move
+        if len(changed_squares) >= 2:
+            player_squares = self._filter_out_opponent_squares(changed_squares)
+            
+            if len(player_squares) >= 2 and len(player_squares) < len(changed_squares):
+                # We filtered out some opponent squares, try to find move in remaining
+                print(f"[DEBUG] Filtered to player squares: {player_squares}")
+                move = self._infer_move(player_squares, board_image)
+                if move is not None and move in self.chess_board.legal_moves:
+                    self.chess_board.push(move)
+                    self.update_baseline(board_image, force=True)
+                    self.stability_counter = 0
+                    self.last_detected_change = None
+                    return move
+            
+            # Still no move found - check if it's pure opponent movement
+            if self._is_opponent_piece_movement(changed_squares):
+                print(f"[DEBUG] Detected opponent piece movement on {changed_squares}, updating baseline")
+                self.update_baseline(board_image, force=True)
+                self.stability_counter = 0
+                self.last_detected_change = None
+                return None
         
         return None
     
@@ -154,20 +255,92 @@ class MoveDetector:
             # Normal move: one square emptied, one square filled
             return self._infer_normal_move(squares_list, board_image)
         
+        elif len(squares_list) == 3:
+            # Could be en passant OR a normal move with one noisy square
+            # Try en passant first
+            ep_move = self._infer_en_passant(squares_list, board_image)
+            if ep_move is not None:
+                return ep_move
+            
+            # Try all pairs of squares to find a valid move (handle noise)
+            for i in range(3):
+                for j in range(i + 1, 3):
+                    pair = [squares_list[i], squares_list[j]]
+                    move = self._infer_normal_move(pair, board_image)
+                    if move is not None and move in self.chess_board.legal_moves:
+                        return move
+            return None
+        
         elif len(squares_list) == 4:
             # Castling: king and rook both move
             return self._infer_castling_move(squares_list)
         
-        elif len(squares_list) == 3:
-            # En passant: pawn moves diagonally, captured pawn disappears
-            return self._infer_en_passant(squares_list, board_image)
-        
         return None
+    
+    def _is_opponent_piece_movement(self, changed_squares: Set[str]) -> bool:
+        """
+        Check if the changed squares represent opponent's piece being moved.
+        
+        This is called when we physically move the opponent's piece on the board
+        (the engine's move). We need to detect this and update the baseline.
+        
+        Args:
+            changed_squares: Set of squares that changed
+            
+        Returns:
+            True if this appears to be opponent's piece movement
+        """
+        its_white_turn = self.chess_board.turn == chess.WHITE
+        
+        for sq_name in changed_squares:
+            sq = chess.parse_square(sq_name)
+            piece = self.chess_board.piece_at(sq)
+            if piece is not None:
+                # Found a piece on one of the changed squares
+                piece_is_white = piece.color == chess.WHITE
+                # If it's White's turn but a Black piece is on a changed square (or vice versa),
+                # this is opponent's piece being moved
+                if piece_is_white != its_white_turn:
+                    return True
+        
+        return False
+    
+    def _filter_out_opponent_squares(self, changed_squares: Set[str]) -> Set[str]:
+        """
+        Filter out squares that have opponent's pieces on them.
+        
+        This is used when both opponent piece movement and player move are detected
+        together (e.g., player moves opponent's pawn and their own piece simultaneously).
+        
+        Args:
+            changed_squares: Set of squares that changed
+            
+        Returns:
+            Set of squares without opponent pieces
+        """
+        its_white_turn = self.chess_board.turn == chess.WHITE
+        player_squares: Set[str] = set()
+        
+        for sq_name in changed_squares:
+            sq = chess.parse_square(sq_name)
+            piece = self.chess_board.piece_at(sq)
+            if piece is None:
+                # Empty square - could be destination of player's move
+                player_squares.add(sq_name)
+            else:
+                piece_is_white = piece.color == chess.WHITE
+                # Keep squares with player's pieces
+                if piece_is_white == its_white_turn:
+                    player_squares.add(sq_name)
+                # Skip squares with opponent's pieces
+        
+        return player_squares
     
     def _infer_normal_move(self, squares: List[str], 
                           board_image: np.ndarray) -> Optional[chess.Move]:
         """
         Infer a normal move (including captures).
+        
         
         Args:
             squares: List of two changed squares
@@ -297,12 +470,20 @@ class MoveDetector:
     def apply_opponent_move(self, move: chess.Move) -> None:
         """
         Apply an opponent's move (received from engine/chess.com).
+        Also flags that the baseline needs to be updated after physical move.
         
         Args:
             move: The opponent's move
         """
         if move in self.chess_board.legal_moves:
             self.chess_board.push(move)
+            # Reset baseline so next frame becomes new baseline
+            # This accounts for the physical move that player must make
+            self.baseline_board_image = None
+            self.stability_counter = 0
+            self.last_detected_change = None
+            self.frames_since_move = 0
+            print(f"[DEBUG] Opponent move applied, baseline reset")
         else:
             print(f"Warning: Opponent move {move} is not legal")
     

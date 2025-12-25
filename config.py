@@ -40,6 +40,15 @@ DARK_PIECE_HSV_HIGH = (20, 200, 120)
 OCCUPANCY_THRESHOLD = 0.25
 
 # =============================================================================
+# MOTION-BASED DETECTION SETTINGS (v2)
+# =============================================================================
+# Frame difference threshold - how much pixel change counts as "different"
+FRAME_DIFF_THRESHOLD = 25  # 0-255, higher = less sensitive
+
+# Square change threshold - what % of pixels in a square must change
+SQUARE_CHANGE_PERCENT = 0.10  # 10% of pixels must differ to count as changed
+
+# =============================================================================
 # CHESS ENGINE SETTINGS
 # =============================================================================
 STOCKFISH_PATH = "stockfish/stockfish-windows-x86-64-avx2.exe"
@@ -59,7 +68,7 @@ TTS_VOLUME = 1.0  # 0.0 to 1.0
 FRAME_DELAY = 0.05
 
 # Number of consecutive frames a move must be stable before accepting
-MOVE_STABILITY_FRAMES = 5
+MOVE_STABILITY_FRAMES = 3  # Reduced for faster play
 
 # =============================================================================
 # DEBUG SETTINGS

@@ -9,6 +9,8 @@ import numpy as np
 from typing import Optional, Tuple, List, Any
 import sys
 import os
+import json
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
@@ -18,10 +20,42 @@ from src.utils import order_points, perspective_transform, draw_board_grid
 class BoardDetector:
     """Detects and extracts chessboard from images."""
     
+    CORNERS_FILE = "board_corners.json"
+    
     def __init__(self) -> None:
         """Initialize board detector."""
         self.last_corners: Optional[np.ndarray] = None
         self.board_size = 400  # Output warped board size
+        self.saved_corners = self._load_corners()
+    
+    def _load_corners(self) -> Optional[np.ndarray]:
+        """Load saved corners from file."""
+        try:
+            if Path(self.CORNERS_FILE).exists():
+                with open(self.CORNERS_FILE, 'r') as f:
+                    data = json.load(f)
+                    corners = np.array(data['corners'], dtype=np.float32)
+                    print(f"Loaded saved board corners from {self.CORNERS_FILE}")
+                    return corners
+        except Exception as e:
+            print(f"Could not load corners: {e}")
+        return None
+    
+    def save_corners(self, corners: np.ndarray) -> bool:
+        """Save corners to file for next time."""
+        try:
+            data = {'corners': corners.tolist()}
+            with open(self.CORNERS_FILE, 'w') as f:
+                json.dump(data, f)
+            print(f"Saved board corners to {self.CORNERS_FILE}")
+            return True
+        except Exception as e:
+            print(f"Could not save corners: {e}")
+            return False
+    
+    def get_saved_corners(self) -> Optional[np.ndarray]:
+        """Get previously saved corners."""
+        return self.saved_corners
         
     def find_board_corners(self, frame: np.ndarray) -> Optional[np.ndarray]:
         """
@@ -51,7 +85,7 @@ class BoardDetector:
     
     def _detect_by_edges(self, gray: np.ndarray, original: np.ndarray) -> Optional[np.ndarray]:
         """
-        Detect board by finding the largest square-like contour.
+        Detect board using multiple methods.
         
         Args:
             gray: Grayscale image
@@ -60,38 +94,76 @@ class BoardDetector:
         Returns:
             Four corner points or None
         """
-        # Edge detection
-        edges = cv2.Canny(gray, config.CANNY_LOW, config.CANNY_HIGH)
+        # Method 1: Canny edge detection
+        corners = self._detect_by_canny(gray, original)
+        if corners is not None:
+            return corners
         
-        # Dilate edges to close gaps
+        # Method 2: Adaptive threshold (better for varying lighting)
+        corners = self._detect_by_adaptive_thresh(gray, original)
+        if corners is not None:
+            return corners
+        
+        # Method 3: Color-based detection for wooden boards
+        corners = self._detect_by_color(original)
+        if corners is not None:
+            return corners
+        
+        return None
+    
+    def _detect_by_canny(self, gray: np.ndarray, original: np.ndarray) -> Optional[np.ndarray]:
+        """Detect using Canny edge detection."""
+        edges = cv2.Canny(gray, config.CANNY_LOW, config.CANNY_HIGH)
         kernel = np.ones((3, 3), np.uint8)
         edges = cv2.dilate(edges, kernel, iterations=2)
+        return self._find_board_contour(edges, original)
+    
+    def _detect_by_adaptive_thresh(self, gray: np.ndarray, original: np.ndarray) -> Optional[np.ndarray]:
+        """Detect using adaptive thresholding - works better with varying lighting."""
+        thresh = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                                       cv2.THRESH_BINARY, 11, 2)
+        edges = cv2.Canny(thresh, 50, 150)
+        kernel = np.ones((3, 3), np.uint8)
+        edges = cv2.dilate(edges, kernel, iterations=2)
+        return self._find_board_contour(edges, original)
+    
+    def _detect_by_color(self, original: np.ndarray) -> Optional[np.ndarray]:
+        """Detect board by looking for brown/tan wooden board colors."""
+        hsv = cv2.cvtColor(original, cv2.COLOR_BGR2HSV)
         
-        # Find contours
+        # Brown/tan color range for wooden boards
+        lower_brown = np.array([8, 30, 60])
+        upper_brown = np.array([30, 180, 220])
+        mask = cv2.inRange(hsv, lower_brown, upper_brown)
+        
+        # Clean up the mask
+        kernel = np.ones((5, 5), np.uint8)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+        
+        return self._find_board_contour(mask, original)
+    
+    def _find_board_contour(self, edges: np.ndarray, original: np.ndarray) -> Optional[np.ndarray]:
+        """Find the board contour in an edge/mask image."""
         contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         
         if not contours:
             return None
         
-        # Filter by area
         image_area = original.shape[0] * original.shape[1]
         min_area = image_area * config.MIN_BOARD_AREA_RATIO
         
-        # Sort contours by area (largest first)
         contours = sorted(contours, key=cv2.contourArea, reverse=True)
         
-        for contour in contours[:5]:  # Check top 5 largest
+        for contour in contours[:5]:
             area = cv2.contourArea(contour)
             if area < min_area:
                 continue
             
-            # Approximate contour to polygon
             peri = cv2.arcLength(contour, True)
             approx = cv2.approxPolyDP(contour, 0.02 * peri, True)
             
-            # Check if it's a quadrilateral
             if len(approx) == 4:
-                # Check if it's roughly square (aspect ratio)
                 corners = approx.reshape(4, 2).astype(np.float32)
                 if self._is_valid_board_shape(corners):
                     return corners

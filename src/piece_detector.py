@@ -6,6 +6,7 @@ Identifies pieces on each square of the chessboard.
 
 import cv2
 import numpy as np
+import chess
 from typing import Optional, Tuple, Dict
 from enum import Enum
 import sys
@@ -406,6 +407,61 @@ class PieceDetector:
                     else:
                         cv2.circle(result, (cx, cy), 15, (0, 0, 0), -1)
                         cv2.circle(result, (cx, cy), 15, (255, 255, 255), 2)
+        
+        return result
+    
+    def visualize_game_state(self, board_image: np.ndarray, 
+                             chess_board: chess.Board,
+                             white_on_bottom: bool = True) -> np.ndarray:
+        """
+        Visualize the board based on game state (not visual detection).
+        
+        This shows what the chess library KNOWS, not what the camera sees.
+        Much more reliable than visual detection.
+        
+        Args:
+            board_image: Warped board image
+            chess_board: python-chess Board object with current game state
+            white_on_bottom: Board orientation
+            
+        Returns:
+            Annotated board image showing actual game state
+        """
+        result = board_image.copy()
+        h, w = board_image.shape[:2]
+        sq_h, sq_w = h // 8, w // 8
+        
+        for row in range(8):
+            for col in range(8):
+                # Convert visual row/col to chess square
+                if white_on_bottom:
+                    chess_row = 7 - row
+                    chess_col = col
+                else:
+                    chess_row = row
+                    chess_col = 7 - col
+                
+                square = chess.square(chess_col, chess_row)
+                piece = chess_board.piece_at(square)
+                
+                if piece is not None:
+                    # Calculate center of square
+                    cx = col * sq_w + sq_w // 2
+                    cy = row * sq_h + sq_h // 2
+                    
+                    # Draw piece indicator
+                    if piece.color == chess.WHITE:
+                        cv2.circle(result, (cx, cy), 15, (255, 255, 255), -1)
+                        cv2.circle(result, (cx, cy), 15, (0, 0, 0), 2)
+                    else:
+                        cv2.circle(result, (cx, cy), 15, (0, 0, 0), -1)
+                        cv2.circle(result, (cx, cy), 15, (255, 255, 255), 2)
+                    
+                    # Add piece letter
+                    piece_char = piece.symbol().upper()
+                    text_color = (0, 0, 0) if piece.color == chess.WHITE else (255, 255, 255)
+                    cv2.putText(result, piece_char, (cx - 6, cy + 5),
+                               cv2.FONT_HERSHEY_SIMPLEX, 0.4, text_color, 1)
         
         return result
 
