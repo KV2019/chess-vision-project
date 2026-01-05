@@ -46,7 +46,7 @@ OCCUPANCY_THRESHOLD = 0.25
 FRAME_DIFF_THRESHOLD = 25  # 0-255, higher = less sensitive
 
 # Square change threshold - what % of pixels in a square must change
-SQUARE_CHANGE_PERCENT = 0.10  # 10% of pixels must differ to count as changed
+SQUARE_CHANGE_PERCENT = 0.15  # 15% of pixels must differ (increased for robustness)
 
 # =============================================================================
 # CHESS ENGINE SETTINGS
@@ -68,7 +68,8 @@ TTS_VOLUME = 1.0  # 0.0 to 1.0
 FRAME_DELAY = 0.05
 
 # Number of consecutive frames a move must be stable before accepting
-MOVE_STABILITY_FRAMES = 3  # Reduced for faster play
+MOVE_STABILITY_FRAMES = 3  # Frames a move must be stable for (increased from 2)
+POST_MOVE_COOLDOWN = 15    # Frames to wait after a move (approx 0.5s)
 
 # =============================================================================
 # DEBUG SETTINGS

@@ -129,32 +129,44 @@ class ChessVisionGame:
         print("  w     - Play as White")
         print("  b     - Play as Black")
         print("  +/-   - Adjust engine strength")
+        print("  [ / ] - Adjust board margin (shrink/grow)")
         print("=" * 50 + "\n")
     
     def _process_frame(self, frame: np.ndarray) -> np.ndarray:
         """Process a camera frame based on current state."""
         display = frame.copy()
         
-        # Try to detect board (priority: manual > saved > auto-detect)
-        if self.manual_corners is not None:
-            corners = self.manual_corners
-        elif self.board_detector.get_saved_corners() is not None:
-            corners = self.board_detector.get_saved_corners()
-        else:
-            corners = self.board_detector.find_board_corners(frame)
+        # Board detection (handled internally by detector now)
+        corners, status = self.board_detector.process_frame(frame)
         
+        # Override with manual if set
+        if self.manual_corners is not None:
+             corners = self.manual_corners
+             status = "Manual Mode"
+
         # Draw board detection
         if corners is not None:
             display = self.board_detector.draw_detected_board(display, corners)
             warped = self.board_detector.extract_board(frame, corners)
             
-            if warped is not None:
+            if warped is not None and "Locked" in status or self.manual_corners is not None:
                 self._process_game_state(warped, display)
+            else:
+                 self._draw_status(display, f"Scanning... {status}", (0, 255, 255))
         else:
-            self._draw_status(display, "Board not found - Press 'm' for manual", (0, 0, 255))
+            self._draw_status(display, "Searching for board... (Ensure good lighting)", (0, 0, 255))
+            if self.board_detector.locked_corners is None and not self.board_detector.is_scanning:
+                 # Auto-start scan if nothing locked
+                 self.board_detector.start_scan()
         
         # Draw state and info
         self._draw_info(display)
+        
+        # Draw Margin Info if in Setup/Scanning
+        if self.state == GameState.SETUP or self.board_detector.is_scanning:
+             msg = f"Margin: {self.board_detector.margin_percentage:.1%} (Use [ and ] to adjust)"
+             cv2.putText(display, msg, (10, display.shape[0] - 120), 
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
         
         return display
     
@@ -313,7 +325,28 @@ class ChessVisionGame:
             self.engine_elo = max(800, self.engine_elo - 100)
             self.engine.set_elo(self.engine_elo)
             print(f"Engine strength: {self.engine_elo} Elo")
+            
+        elif key == ord(']'):
+            # Increase board margin (shrink squares)
+            self.board_detector.set_margin(0.01) # +1%
         
+        elif key == ord('['):
+            # Decrease board margin (grow squares)
+            self.board_detector.set_margin(-0.01) # -1%
+
+        elif key == ord('l'):
+            # Lighting recalibration (dynamic)
+            if self.board_detector.get_locked_corners() is not None:
+                corners = self.board_detector.get_locked_corners()
+                warped = self.board_detector.extract_board(frame, corners)
+                if warped is not None:
+                    print("\nRecalibrating lighting...")
+                    self.piece_detector.calibrate_from_game_state(
+                        warped, self.move_detector.chess_board, self.white_on_bottom)
+                    self.speech.speak("Lighting recalibrated")
+            else:
+                print("Board not locked. Cannot recalibrate lighting.")
+
         return True
     
     def _calibrate(self, frame: np.ndarray) -> None:
@@ -322,10 +355,11 @@ class ChessVisionGame:
         
         if self.manual_corners is not None:
             corners = self.manual_corners
-        elif self.board_detector.get_saved_corners() is not None:
-            corners = self.board_detector.get_saved_corners()
+        elif self.board_detector.get_locked_corners() is not None:
+            corners = self.board_detector.get_locked_corners()
         else:
-            corners = self.board_detector.find_board_corners(frame)
+            # Force a single detection attempt
+            corners = self.board_detector.detect_now(frame)
         
         if corners is None:
             print("ERROR: No board detected. Please use manual selection (press 'm')")
@@ -414,7 +448,9 @@ class ChessVisionGame:
         self.move_detector.reset()
         self.state = GameState.SETUP
         self.piece_detector.is_calibrated = False
-        print("\nGame reset. Press 'c' to calibrate with starting position.")
+        self.manual_corners = None
+        self.board_detector.force_rescan()  # Force clear and rescan
+        print("\nGame reset. Scanning for board...")
         self.speech.speak("Game reset")
 
 

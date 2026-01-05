@@ -2,13 +2,13 @@
 Text-to-speech module for Chess Vision
 
 Announces moves and game events out loud.
+Uses PowerShell's System.Speech for reliable Windows TTS.
 """
 
-# pyttsx3 has no type stubs, so we need type: ignore for its imports
-import pyttsx3  # type: ignore[import-untyped]
+import subprocess
 import threading
 import queue
-from typing import Optional, Any
+from typing import Optional
 from types import TracebackType
 import chess
 import sys
@@ -19,19 +19,21 @@ import config
 
 
 class SpeechEngine:
-    """Text-to-speech engine for announcing moves."""
+    """Text-to-speech engine for announcing moves using PowerShell."""
     
     def __init__(self, rate: int = config.TTS_RATE, volume: float = config.TTS_VOLUME):
         """
         Initialize speech engine.
         
         Args:
-            rate: Speech rate (words per minute)
-            volume: Volume (0.0 to 1.0)
+            rate: Speech rate (words per minute) - mapped to PowerShell rate (-10 to 10)
+            volume: Volume (0.0 to 1.0) - mapped to PowerShell volume (0 to 100)
         """
-        self.rate = rate
-        self.volume = volume
-        self._engine: Any = None  # pyttsx3.Engine - untyped library
+        # Map rate from ~100-300 wpm to PowerShell's -10 to 10 scale
+        # 150 wpm -> 0, 100 wpm -> -5, 200 wpm -> 5
+        self.rate = max(-10, min(10, (rate - 150) // 10))
+        # Map volume from 0.0-1.0 to 0-100
+        self.volume = int(volume * 100)
         self.speech_queue: queue.Queue[Optional[str]] = queue.Queue()
         self.speech_thread: Optional[threading.Thread] = None
         self.running = False
@@ -44,19 +46,6 @@ class SpeechEngine:
             True if started successfully
         """
         try:
-            self._engine = pyttsx3.init()  # type: ignore[no-untyped-call]
-            self._engine.setProperty('rate', self.rate)  # type: ignore[union-attr]
-            self._engine.setProperty('volume', self.volume)  # type: ignore[union-attr]
-            
-            # List available voices
-            voices: Any = self._engine.getProperty('voices')  # type: ignore[union-attr]
-            if voices is not None:
-                try:
-                    voice_count = len(voices)  # type: ignore[arg-type]
-                    print(f"Available voices: {voice_count}")
-                except TypeError:
-                    print("Voices available")
-            
             # Start background thread for non-blocking speech
             self.running = True
             self.speech_thread = threading.Thread(target=self._speech_worker, daemon=True)
@@ -65,7 +54,7 @@ class SpeechEngine:
             # Test speech
             self.speak("Chess Vision ready")
             
-            print("Speech engine started")
+            print("Speech engine started (PowerShell)")
             return True
             
         except Exception as e:
@@ -79,11 +68,32 @@ class SpeechEngine:
             self.speech_queue.put(None)  # Signal to stop
             self.speech_thread.join(timeout=2)
         
-        if self._engine is not None:
-            self._engine.stop()  # type: ignore[union-attr]
-            self._engine = None
-        
         print("Speech engine stopped")
+    
+    def _speak_powershell(self, text: str) -> None:
+        """Speak text using PowerShell's System.Speech."""
+        # Escape single quotes in text
+        escaped_text = text.replace("'", "''")
+        
+        # PowerShell command to use System.Speech
+        ps_command = f'''
+Add-Type -AssemblyName System.Speech
+$synth = New-Object System.Speech.Synthesis.SpeechSynthesizer
+$synth.Rate = {self.rate}
+$synth.Volume = {self.volume}
+$synth.Speak('{escaped_text}')
+'''
+        
+        try:
+            subprocess.run(
+                ['powershell', '-NoProfile', '-Command', ps_command],
+                capture_output=True,
+                timeout=10
+            )
+        except subprocess.TimeoutExpired:
+            print(f"[SPEECH] Timeout speaking: {text}")
+        except Exception as e:
+            print(f"[SPEECH] Error: {e}")
     
     def _speech_worker(self) -> None:
         """Background worker thread for speech."""
@@ -92,30 +102,15 @@ class SpeechEngine:
                 text = self.speech_queue.get(timeout=0.5)
                 if text is None:  # Stop signal
                     break
-                if self._engine is not None:
-                    print(f"[SPEECH] Saying: {text}")
-                    self._engine.say(text)  # type: ignore[union-attr]
-                    self._engine.runAndWait()  # type: ignore[union-attr]
-                    print(f"[SPEECH] Done")
+                print(f"[SPEECH] Saying: {text}")
+                self._speak_powershell(text)
+                print(f"[SPEECH] Done")
             except queue.Empty:
                 continue
             except Exception as e:
                 print(f"Speech error: {e}")
     
-    def _speak_in_thread(self, text: str) -> None:
-        """Actually speak in a separate thread using subprocess for reliability."""
-        try:
-            import subprocess
-            # Use PowerShell to speak - more reliable with OpenCV running
-            ps_cmd = f'Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate = 2; $s.Speak("{text}")'
-            subprocess.run(
-                ["powershell", "-Command", ps_cmd],
-                capture_output=True,
-                timeout=10
-            )
-            print(f"[SPEECH] Done: {text}")
-        except Exception as e:
-            print(f"Speech error: {e}")
+
     
     def speak(self, text: str, blocking: bool = False) -> None:
         """
@@ -123,14 +118,15 @@ class SpeechEngine:
         
         Args:
             text: Text to speak
-            blocking: If True, wait for speech to complete
+            blocking: If True, wait for speech to complete (not recommended for game loop)
         """
-        print(f"[SPEECH] Saying: {text}")
-        # Run speech in background thread to avoid blocking OpenCV
-        thread = threading.Thread(target=self._speak_in_thread, args=(text,), daemon=True)
-        thread.start()
         if blocking:
-            thread.join()
+            if self._engine is not None:
+                self._engine.say(text)
+                self._engine.runAndWait()
+        else:
+            # Add to queue for background processing
+            self.speech_queue.put(text)
     
     def speak_move(self, move: chess.Move, board_before_move: chess.Board) -> None:
         """

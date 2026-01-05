@@ -6,7 +6,7 @@ Detects when a move is made by comparing board states.
 
 import cv2
 import numpy as np
-from typing import Optional, List, Set
+from typing import Optional, List, Set, Dict
 import chess
 import sys
 import os
@@ -33,12 +33,18 @@ class MoveDetector:
         self.baseline_board_image: Optional[np.ndarray] = None  # Smoothed baseline
         self.chess_board = chess.Board()  # Tracks game state for validation
         self.white_on_bottom = True
-        self.stability_counter = 0
-        self.last_detected_change: Optional[Set[str]] = None
-        self.frames_since_move = 0  # Count frames since last move
-        self.baseline_alpha = 0.05  # How fast to update baseline (lower = more stable)
-        self.motion_cooldown = 0  # Frames to wait after motion stops
         self.last_frame: Optional[np.ndarray] = None  # For motion detection
+        
+        # Missing variables required by methods
+        self.frames_since_move = 0
+        self.baseline_alpha = 0.05
+        self.motion_cooldown = 0
+        self.stability_counter = 0  # Kept for compatibility with reset()
+        self.move_accept_cooldown = 0  # Cooldown after a move is accepted
+        
+        # Per-square stability tracking
+        self.square_stability: Dict[str, int] = {}  # Map square -> frames stable
+        self.stability_threshold = 2  # Frames required to confirm a square changed
         
     def set_orientation(self, white_on_bottom: bool) -> None:
         """Set board orientation."""
@@ -81,6 +87,10 @@ class MoveDetector:
         
         self.previous_board_image = board_image.copy()
         self.frames_since_move = 0
+        
+        if force:
+            self.move_accept_cooldown = config.POST_MOVE_COOLDOWN
+            print(f"[DEBUG] Baseline updated (forced), setting cooldown: {self.move_accept_cooldown}")
     
     def detect_changed_squares(self, board_image: np.ndarray) -> Set[str]:
         """
@@ -99,6 +109,7 @@ class MoveDetector:
             motion_amount = float(np.mean(motion_gray))
             
             if motion_amount > 8:  # Significant motion detected (hand moving)
+                print(f"[DEBUG] Hand motion detected: {motion_amount:.1f} (waiting for hand to clear)")
                 self.motion_cooldown = 5  # Wait 5 frames after motion stops (faster)
                 self.last_frame = board_image.copy()
                 return set()  # Don't process while hand is moving
@@ -107,7 +118,15 @@ class MoveDetector:
         
         if self.motion_cooldown > 0:
             self.motion_cooldown -= 1
+            print(f"[DEBUG] Motion cooldown: {self.motion_cooldown} frames remaining")
+            print(f"[DEBUG] Motion cooldown: {self.motion_cooldown} frames remaining")
             return set()  # Still cooling down after motion
+        
+        if self.move_accept_cooldown > 0:
+            self.move_accept_cooldown -= 1
+            if self.move_accept_cooldown % 5 == 0:
+                 print(f"[DEBUG] Move accept cooldown: {self.move_accept_cooldown}")
+            return set()  # Ignore changes right after a move
         
         if self.baseline_board_image is None:
             self.update_baseline(board_image, force=True)
@@ -123,21 +142,30 @@ class MoveDetector:
         # Threshold the difference
         _, thresh_diff = cv2.threshold(gray_diff, config.FRAME_DIFF_THRESHOLD, 255, cv2.THRESH_BINARY)
         
-        # Split into squares and check each one
-        squares = split_board_into_squares(thresh_diff)
+        # Vectorized change detection (much faster)
+        # Assuming board is 400x400, reshaping to (8, 50, 8, 50) allows instant block processing
+        # Note: If board size is dynamic, we need to ensure it's divisible by 8 or resize
+        H, W = thresh_diff.shape
+        if H % 8 != 0 or W % 8 != 0:
+            # Should be 400x400 from board_detector, but safety check
+            thresh_diff = cv2.resize(thresh_diff, (400, 400))
+        
+        # Reshape to (8 rows, 50px height, 8 cols, 50px width)
+        # Then transpose to (8, 8, 50, 50) to group squares
+        grid = thresh_diff.reshape(8, 50, 8, 50).transpose(0, 2, 1, 3)
+        
+        # Calculate mean > 0 (pixel is changed) for each square instantly
+        # Result is 8x8 matrix of change ratios
+        change_ratios = np.mean(grid > 0, axis=(2, 3))
+        
+        # Find indices where change ratio > threshold
+        changed_indices = np.argwhere(change_ratios > config.SQUARE_CHANGE_PERCENT)
         
         changed: Set[str] = set()
-        max_change_ratio = 0.0
-        for row in range(8):
-            for col in range(8):
-                square_diff = squares[row][col]
-                # Calculate what percentage of pixels changed
-                change_ratio = np.sum(square_diff > 0) / square_diff.size
-                max_change_ratio = max(max_change_ratio, change_ratio)
-                
-                if change_ratio > config.SQUARE_CHANGE_PERCENT:
-                    square_name = square_to_algebraic(row, col, self.white_on_bottom)
-                    changed.add(square_name)
+        for row, col in changed_indices:
+             square_name = square_to_algebraic(row, col, self.white_on_bottom)
+             changed.add(square_name)
+
         
         # If no significant change, continuously update baseline to adapt to lighting/camera noise
         if len(changed) <= 1:  # Allow for 1 random noisy square
@@ -168,19 +196,34 @@ class MoveDetector:
             self.stability_counter = 0
             return None
         
-        # Check stability (same change for multiple frames)
-        if changed_squares == self.last_detected_change:
-            self.stability_counter += 1
-        else:
-            self.stability_counter = 1
-            self.last_detected_change = changed_squares
+        # Update stability counters for all squares
+        confirmed_changes: Set[str] = set()
         
-        # Wait for stable detection
-        if self.stability_counter < config.MOVE_STABILITY_FRAMES:
+        # Decay unseen squares
+        for sq in list(self.square_stability.keys()):
+            if sq not in changed_squares:
+                self.square_stability[sq] = max(0, self.square_stability[sq] - 1)
+                if self.square_stability[sq] == 0:
+                    del self.square_stability[sq]
+        
+        # Increment seen squares
+        for sq in changed_squares:
+            self.square_stability[sq] = self.square_stability.get(sq, 0) + 1
+            
+        # Collect confirmed changes
+        for sq, count in self.square_stability.items():
+            if count >= self.stability_threshold:
+                confirmed_changes.add(sq)
+        
+        if not confirmed_changes:
             return None
-        
-        # Try to determine the move from changed squares
-        move = self._infer_move(changed_squares, board_image)
+            
+        # Debug logging (rate limited or only on change)
+        if len(confirmed_changes) >= 2:
+             print(f"[DEBUG] Confirmed changes (stable): {confirmed_changes}")
+
+        # Try to determine the move from CONFIRMED changed squares
+        move = self._infer_move(confirmed_changes, board_image)
         
         if move is not None:
             # Validate move is legal
@@ -189,8 +232,9 @@ class MoveDetector:
                 self.chess_board.push(move)
                 # Update baseline (force reset after move)
                 self.update_baseline(board_image, force=True)
-                self.stability_counter = 0
-                self.last_detected_change = None
+                # Update baseline (force reset after move)
+                self.update_baseline(board_image, force=True)
+                self.square_stability.clear()  # Reset counters
                 return move
             else:
                 # Move detected but not legal for current player
@@ -341,7 +385,6 @@ class MoveDetector:
         """
         Infer a normal move (including captures).
         
-        
         Args:
             squares: List of two changed squares
             board_image: Current board image
@@ -364,22 +407,58 @@ class MoveDetector:
         sq2_occupied = self.piece_detector.is_square_occupied(
             current_squares[row2][col2], is_light_sq2)
         
+        # Get raw ratios for tie-breaking
+        ratio1 = self.piece_detector.get_occupancy_ratio(
+            current_squares[row1][col1], is_light_sq1)
+        ratio2 = self.piece_detector.get_occupancy_ratio(
+            current_squares[row2][col2], is_light_sq2)
+            
+        print(f"[DEBUG] Ambiguity check: {sq1}={sq1_occupied}({ratio1:.2f}), {sq2}={sq2_occupied}({ratio2:.2f})")
+        
         if sq1_occupied and not sq2_occupied:
             # sq2 -> sq1 (piece moved from sq2 to sq1)
+            print(f"[DEBUG] Resolved: {sq2} -> {sq1} (based on occupancy)")
             from_sq = chess.parse_square(sq2)
             to_sq = chess.parse_square(sq1)
         elif sq2_occupied and not sq1_occupied:
             # sq1 -> sq2 (piece moved from sq1 to sq2)
+            print(f"[DEBUG] Resolved: {sq1} -> {sq2} (based on occupancy)")
             from_sq = chess.parse_square(sq1)
             to_sq = chess.parse_square(sq2)
         else:
             # Ambiguous - both occupied or both empty
-            # This can happen with captures - try both
-            for from_s, to_s in [(sq1, sq2), (sq2, sq1)]:
+            print(f"[DEBUG] Ambiguous occupancy! Trying both directions for legality...")
+            
+            # If both are highly occupied, it's likely a false positive (neither is empty)
+            high_thresh = 0.6
+            if ratio1 > high_thresh and ratio2 > high_thresh:
+                print(f"[DEBUG] REJECTED: Both squares highly occupied (>{high_thresh}). Neither looks empty.")
+                return None
+
+            valid_moves = []
+            # Try both directions
+            for from_s, to_s, r_from, r_to in [(sq1, sq2, ratio1, ratio2), (sq2, sq1, ratio2, ratio1)]:
                 move = chess.Move(chess.parse_square(from_s), chess.parse_square(to_s))
                 if move in self.chess_board.legal_moves:
-                    return move
-            return None
+                    # Check visual consistency: Source should be LESS occupied than Dest
+                    # (Source becomes empty, Dest becomes occupied)
+                    if r_from < r_to:
+                        valid_moves.append(move)
+                    else:
+                        print(f"[DEBUG] Rejected legal move {move}: Source occupancy ({r_from:.2f}) > Dest ({r_to:.2f})")
+            
+            if len(valid_moves) == 1:
+                move = valid_moves[0]
+                print(f"[DEBUG] Only one visually consistent legal move found: {move}")
+                return move
+            elif len(valid_moves) > 1:
+                 # If both valid, pick the one with bigger ratio difference?
+                 # Or just first (rare case)
+                 print(f"[DEBUG] Multiple valid moves found: {valid_moves}. Defaulting to first.")
+                 return valid_moves[0]
+            else:
+                 print(f"[DEBUG] No visually consistent legal moves found")
+                 return None
         
         move = chess.Move(from_sq, to_sq)
         

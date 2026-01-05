@@ -168,6 +168,53 @@ class PieceDetector:
         
         self.is_calibrated = True
         print(f"Calibration complete: white avg={avg_white:.1f}, black avg={avg_black:.1f}, threshold={self.light_piece_threshold:.1f}")
+
+    def calibrate_from_game_state(self, board_image: np.ndarray, chess_board: chess.Board, is_white_bottom: bool) -> None:
+        """
+        Recalibrate empty squares using the current valid game state.
+        Useful if lighting conditions change mid-game.
+        """
+        from src.utils import split_board_into_squares
+        squares = split_board_into_squares(board_image)
+        
+        empty_light_samples = []
+        empty_dark_samples = []
+        
+        print(f"[DEBUG] Dynamic calibration starting... (White bottom: {is_white_bottom})")
+        
+        for row in range(8):
+            for col in range(8):
+                # Map visual row/col to chess square
+                if is_white_bottom:
+                    chess_row = 7 - row
+                    chess_col = col
+                else:
+                    chess_row = row
+                    chess_col = 7 - col
+                
+                square_idx = chess.square(chess_col, chess_row)
+                piece = chess_board.piece_at(square_idx)
+                
+                if piece is None:
+                    # This square is known to be empty
+                    sq_img = squares[row][col]
+                    is_light = ((row + col) % 2 == 0)
+                    
+                    if is_light:
+                        empty_light_samples.append(sq_img)
+                    else:
+                        empty_dark_samples.append(sq_img)
+        
+        # Update averages
+        if empty_light_samples:
+            self.empty_light_square = np.mean(empty_light_samples, axis=0).astype(np.uint8)
+            print(f"[DEBUG] Updated empty light reference from {len(empty_light_samples)} samples")
+            
+        if empty_dark_samples:
+            self.empty_dark_square = np.mean(empty_dark_samples, axis=0).astype(np.uint8)
+            print(f"[DEBUG] Updated empty dark reference from {len(empty_dark_samples)} samples")
+            
+        self.is_calibrated = True
     
     def _get_center_region(self, square: np.ndarray, margin: float = 0.25) -> np.ndarray:
         """
@@ -184,29 +231,29 @@ class PieceDetector:
         m = int(min(h, w) * margin)
         return square[m:h-m, m:w-m]
     
-    def is_square_occupied(self, square: np.ndarray, is_light_square: bool) -> bool:
+    def get_occupancy_ratio(self, square: np.ndarray, is_light_square: bool) -> float:
         """
-        Determine if a square has a piece on it.
+        Get the occupancy ratio (0.0 to 1.0) for a square.
         
         Args:
             square: Image of the square
             is_light_square: Whether this is a light-colored board square
             
         Returns:
-            True if square is occupied
+            Ratio of pixels that differ significantly from empty square
         """
         if not self.is_calibrated:
-            # Fallback: use variance-based detection
+            # Fallback: use variance-based score normalized roughly to 0-1
             gray = cv2.cvtColor(square, cv2.COLOR_BGR2GRAY)
             center = self._get_center_region(gray)
             variance = np.var(center)
-            return bool(variance > 500)  # Pieces add texture/variance
+            return min(1.0, variance / 2000.0)
         
         # Compare to calibrated empty square
         reference = self.empty_light_square if is_light_square else self.empty_dark_square
         
         if reference is None:
-            return False
+            return 0.0
         
         # Calculate difference from empty square
         diff = cv2.absdiff(square, reference)
@@ -219,7 +266,21 @@ class PieceDetector:
         _, thresh = cv2.threshold(center_diff, 30, 255, cv2.THRESH_BINARY)
         diff_ratio = np.sum(thresh > 0) / thresh.size
         
-        return bool(diff_ratio > self.occupancy_threshold)
+        return diff_ratio
+
+    def is_square_occupied(self, square: np.ndarray, is_light_square: bool) -> bool:
+        """
+        Determine if a square has a piece on it.
+        
+        Args:
+            square: Image of the square
+            is_light_square: Whether this is a light-colored board square
+            
+        Returns:
+            True if square is occupied
+        """
+        ratio = self.get_occupancy_ratio(square, is_light_square)
+        return bool(ratio > self.occupancy_threshold)
     
     def detect_piece_color(self, square: np.ndarray) -> PieceColor:
         """
